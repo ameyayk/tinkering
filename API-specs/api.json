@@ -1,0 +1,838 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "Todo Service API",
+    "version": "0.1.0",
+    "description": "Backend API for the Todo app (iteration 1). Implemented in Go.\n\n**Roles**\n- `USER`: signs in through an OAuth provider (Google, GitHub). Can create todos (always assigned to themselves) and work on the todos assigned to them.\n- `ADMIN`: seeded at deploy time and signs in with a username and password. Can see every todo, reassign todos and run reports.\n\n**Authentication**: every endpoint except `/auth/*` needs a bearer JWT issued by this service. The JWT is returned after an OAuth callback or an admin login. It carries `sub` (user id), `role`, `jti` (a unique token id), `iat` and `exp` claims. Access tokens live for 15 minutes (`ACCESS_TOKEN_TTL`).\n\n**Token revocation (blacklist)**: an admin can revoke tokens before they expire, using the `/admin/revocations/*` endpoints. The blacklist is stored in **Aerospike** (NoSQL), whichever database holds the todos. After checking the JWT's signature and expiry, the auth middleware runs one Aerospike batch read of two keys:\n- `revoked_tokens/<jti>`: if the record exists, this one token is revoked.\n- `revoked_users/<sub>`: if `iat <= revokedBefore`, every token issued to the user up to that moment is revoked. (The user can sign in again and gets a new token. Blocking sign-in completely is a different feature: disabling the account.)\n\nA revoked token gets `401` with `code: TOKEN_REVOKED`. **If Aerospike is down**, the middleware checks against a copy of the blacklist that each instance keeps in memory. The copy is re-read in full every 5 seconds (`BLACKLIST_SYNC_INTERVAL`); it is small because entries expire. While Aerospike is down no new revocations can be made, so only those made in the last few seconds before the outage are missed. The middleware **fails closed** (`503`) when (a) the copy is older than `ACCESS_TOKEN_TTL` (15 min) or the instance has never synced, or (b) the route is under `/admin/*`, which is always strict. Blacklist records carry an Aerospike TTL equal to the longest a token can live, plus allowed clock skew, so they expire by themselves once every token they block has expired. Only `ADMIN` routes write to the blacklist, and each change also goes to a permanent admin audit log. When Aerospike is up, it is read on every request (not the copy), so a revocation applies to the very next request.\n\n**Authorization** is checked in two layers:\n1. **By role, per route.** Every admin-only operation lives under `/admin/*`. In the Go router, that route group sits behind one `RequireRole(ADMIN)` middleware, so a new admin endpoint cannot be added without the check. Each operation also states its required role in `x-required-role` (`PUBLIC`, `USER`, or `ADMIN`; `USER` means any signed-in user).\n2. **By ownership, per record.** For a `USER`, the service checks `todo.assigneeId == caller` inside the handler. The repository layer adds the same condition to the query (`WHERE assignee_id = :me`), so a forgotten check still cannot return another user's data. Asking for a todo you can't see returns `404`, not `403`, so the API does not reveal that it exists. Ids are random UUIDv4, so they cannot be guessed.\n\n| Operation | USER | ADMIN |\n|---|---|---|\n| Create todo | Assigned to self only (a different `assigneeId` returns 403) | Any assignee |\n| List todos | Own todos only (an `assigneeId` other than self returns 403) | All todos, can filter by `assigneeId` |\n| Get / update / change status / delete a todo | Only if they are the assignee (otherwise 404) | Any todo |\n| `PUT /admin/todos/{id}/assignee` | 403 | Allowed |\n| `GET /admin/users` | 403 | Allowed |\n| `GET /admin/reports/todo-aging` | 403 | Allowed |\n| `/admin/revocations/*` (revoke or restore tokens, list the blacklist) | 403 | Allowed |\n\n**Status codes:** `401` means no token, or an invalid, expired or revoked token. `403` means the token is valid but the role does not allow the action. `404` means not found or not visible.\n\n**Todo lifecycle**: `CREATED` -> `IN_PROGRESS` -> `DONE`, and `BLOCKED` can be entered from `CREATED` or `IN_PROGRESS`. Allowed transitions:\n- CREATED -> IN_PROGRESS, BLOCKED, DONE\n- IN_PROGRESS -> BLOCKED, DONE\n- BLOCKED -> IN_PROGRESS, DONE\n- DONE -> IN_PROGRESS (reopen)\n\nAn invalid transition returns `409 Conflict`. No transition leads back to `CREATED`.\n\n**Timestamps** are RFC 3339 and stored in UTC."
+  },
+  "servers": [
+    { "url": "http://localhost:8080/api/v1", "description": "Local development" }
+  ],
+  "tags": [
+    { "name": "Auth", "description": "OAuth login for users, password login for the seeded admin" },
+    { "name": "Users", "description": "The current user and the user directory" },
+    { "name": "Todos", "description": "Create, read, update and query todos" },
+    { "name": "Admin", "description": "Admin-only operations: reassignment" },
+    { "name": "Reports", "description": "Admin-only reporting tab" },
+    { "name": "Token revocation", "description": "Admin-only management of the token blacklist (stored in Aerospike)" }
+  ],
+  "security": [ { "bearerAuth": [] } ],
+  "paths": {
+    "/auth/oauth/{provider}/authorize": {
+      "get": {
+        "tags": ["Auth"],
+        "summary": "Start an OAuth login",
+        "description": "Redirects the browser to the provider's consent screen. The service generates `state` and a PKCE verifier and keeps them in a short-lived, signed cookie.",
+        "operationId": "oauthAuthorize",
+        "x-required-role": "PUBLIC",
+        "security": [],
+        "parameters": [
+          { "$ref": "#/components/parameters/OAuthProvider" },
+          {
+            "name": "redirect_uri",
+            "in": "query",
+            "required": false,
+            "description": "Frontend URL to send the user back to after login. Must be on the allow-list.",
+            "schema": { "type": "string", "format": "uri" }
+          }
+        ],
+        "responses": {
+          "302": {
+            "description": "Redirect to the provider",
+            "headers": { "Location": { "schema": { "type": "string", "format": "uri" } } }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" }
+        }
+      }
+    },
+    "/auth/oauth/{provider}/callback": {
+      "get": {
+        "tags": ["Auth"],
+        "summary": "OAuth callback",
+        "description": "The provider redirects here. The service exchanges the code, reads the user's email and profile, creates the user on first login (role `USER`) and links the provider identity.\n\n**Browser sign-in** (the authorize step had a `redirect_uri`): the response is a `302` to that URI, carrying the result in the URL **fragment**. Browsers never send the fragment to a server, so the token stays out of server and proxy logs. The frontend must remove it from the address bar immediately.\n- Success: `#access_token=…&token_id=…&token_type=Bearer&expires_in=900`\n- Failure: `#error=<code>`, for example `OAUTH_LOGIN_FAILED`, `EMAIL_NOT_VERIFIED` or `ADMIN_OAUTH_FORBIDDEN`\n\nWithout a `redirect_uri` the token is returned as JSON (200). A missing or forged login state always gets a plain `401`, never a redirect.",
+        "operationId": "oauthCallback",
+        "x-required-role": "PUBLIC",
+        "security": [],
+        "parameters": [
+          { "$ref": "#/components/parameters/OAuthProvider" },
+          { "name": "code", "in": "query", "required": true, "schema": { "type": "string" } },
+          { "name": "state", "in": "query", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": {
+            "description": "Logged in (no redirect_uri was given)",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AuthToken" } } }
+          },
+          "302": {
+            "description": "Browser sign-in: redirect to the frontend with the token or the error in the URL fragment",
+            "headers": {
+              "Location": { "schema": { "type": "string", "format": "uri" }, "example": "https://app.example.com/auth/callback#access_token=eyJ...&token_id=...&token_type=Bearer&expires_in=900" },
+              "Referrer-Policy": { "schema": { "type": "string", "enum": ["no-referrer"] } }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" }
+        }
+      }
+    },
+    "/auth/admin/login": {
+      "post": {
+        "tags": ["Auth"],
+        "summary": "Admin login",
+        "description": "Password login for the seeded admin account. Only accounts with role `ADMIN` can use it.",
+        "operationId": "adminLogin",
+        "x-required-role": "PUBLIC",
+        "security": [],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AdminLoginRequest" } } }
+        },
+        "responses": {
+          "200": {
+            "description": "Logged in",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AuthToken" } } }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" }
+        }
+      }
+    },
+    "/users/me": {
+      "get": {
+        "tags": ["Users"],
+        "summary": "Get the current user",
+        "operationId": "getCurrentUser",
+        "x-required-role": "USER",
+        "responses": {
+          "200": {
+            "description": "The authenticated user",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/User" } } }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "503": { "$ref": "#/components/responses/ServiceUnavailable" }
+        }
+      }
+    },
+    "/admin/users": {
+      "get": {
+        "tags": ["Users", "Admin"],
+        "summary": "List users (admin only)",
+        "description": "Used by the admin to pick a new assignee or the user for a report.",
+        "operationId": "listUsers",
+        "x-required-role": "ADMIN",
+        "parameters": [
+          { "name": "q", "in": "query", "required": false, "description": "Case-insensitive prefix match on email or userName.", "schema": { "type": "string" } },
+          { "$ref": "#/components/parameters/Limit" },
+          { "$ref": "#/components/parameters/Cursor" }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page of users",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/UserPage" } } }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "503": { "$ref": "#/components/responses/ServiceUnavailable" },
+          "403": { "$ref": "#/components/responses/Forbidden" }
+        }
+      }
+    },
+    "/todos": {
+      "post": {
+        "tags": ["Todos"],
+        "summary": "Create a todo",
+        "description": "Creates a todo with status `CREATED`. A `USER` cannot pick the assignee: the todo is always assigned to the caller, and sending an `assigneeId` other than their own returns `403`. An `ADMIN` may set `assigneeId` to any user; if left out, it defaults to the admin.",
+        "operationId": "createTodo",
+        "x-required-role": "USER",
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CreateTodoRequest" } } }
+        },
+        "responses": {
+          "201": {
+            "description": "Created",
+            "headers": { "Location": { "schema": { "type": "string" } } },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Todo" } } }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "503": { "$ref": "#/components/responses/ServiceUnavailable" },
+          "403": { "$ref": "#/components/responses/Forbidden" }
+        }
+      },
+      "get": {
+        "tags": ["Todos"],
+        "summary": "List todos",
+        "description": "Covers the user query patterns:\n- all todos: no filters\n- by status: `status`, repeatable (`?status=IN_PROGRESS&status=BLOCKED`)\n- due by a date: `dueBy=2026-12-31`, which returns todos whose `dueBy` is on or before the end of that day in `tz`\n\nFilters can be combined. A `USER` only sees todos assigned to them. An `ADMIN` sees all todos and can narrow them with `assigneeId`.",
+        "operationId": "listTodos",
+        "x-required-role": "USER",
+        "parameters": [
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "style": "form",
+            "explode": true,
+            "schema": { "type": "array", "items": { "$ref": "#/components/schemas/TodoStatus" } }
+          },
+          {
+            "name": "dueBy",
+            "in": "query",
+            "required": false,
+            "description": "Calendar date (YYYY-MM-DD). Returns todos due on or before the end of this day. Todos with no due date are left out.",
+            "schema": { "type": "string", "format": "date" },
+            "example": "2026-12-31"
+          },
+          {
+            "name": "tz",
+            "in": "query",
+            "required": false,
+            "description": "IANA time zone used to read `dueBy` as a day. Default: UTC.",
+            "schema": { "type": "string", "default": "UTC" },
+            "example": "Asia/Kolkata"
+          },
+          {
+            "name": "assigneeId",
+            "in": "query",
+            "required": false,
+            "description": "An ADMIN can filter by any user. A USER may only send their own id, and any other id returns 403. The service never quietly widens or narrows a USER's scope.",
+            "schema": { "type": "string", "format": "uuid" }
+          },
+          {
+            "name": "sort",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "string", "enum": ["dueBy", "-dueBy", "createdAt", "-createdAt", "updatedAt", "-updatedAt"], "default": "-createdAt" }
+          },
+          { "$ref": "#/components/parameters/Limit" },
+          { "$ref": "#/components/parameters/Cursor" }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page of todos",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/TodoPage" } } }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "503": { "$ref": "#/components/responses/ServiceUnavailable" },
+          "403": { "$ref": "#/components/responses/Forbidden" }
+        }
+      }
+    },
+    "/todos/{todoId}": {
+      "parameters": [ { "$ref": "#/components/parameters/TodoId" } ],
+      "get": {
+        "tags": ["Todos"],
+        "summary": "Get a todo",
+        "description": "A `USER` gets `404` for a todo not assigned to them, so the API does not reveal that it exists.",
+        "operationId": "getTodo",
+        "x-required-role": "USER",
+        "responses": {
+          "200": {
+            "description": "The todo",
+            "headers": { "ETag": { "schema": { "type": "string" } } },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Todo" } } }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "503": { "$ref": "#/components/responses/ServiceUnavailable" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      },
+      "patch": {
+        "tags": ["Todos"],
+        "summary": "Update a todo's details",
+        "description": "Changes title, summary and due date. Status and assignee have their own endpoints. Send `If-Match` with the ETag to avoid overwriting someone else's change.",
+        "operationId": "updateTodo",
+        "x-required-role": "USER",
+        "parameters": [ { "$ref": "#/components/parameters/IfMatch" } ],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/UpdateTodoRequest" } } }
+        },
+        "responses": {
+          "200": {
+            "description": "Updated",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Todo" } } }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "503": { "$ref": "#/components/responses/ServiceUnavailable" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "412": { "$ref": "#/components/responses/PreconditionFailed" }
+        }
+      },
+      "delete": {
+        "tags": ["Todos"],
+        "summary": "Delete a todo",
+        "description": "The assignee or an admin can delete a todo.",
+        "operationId": "deleteTodo",
+        "x-required-role": "USER",
+        "responses": {
+          "204": { "description": "Deleted" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "503": { "$ref": "#/components/responses/ServiceUnavailable" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      }
+    },
+    "/todos/{todoId}/status": {
+      "parameters": [ { "$ref": "#/components/parameters/TodoId" } ],
+      "put": {
+        "tags": ["Todos"],
+        "summary": "Change a todo's status",
+        "description": "Moves the todo through its lifecycle. The allowed transitions are listed in the API description; others return `409`.",
+        "operationId": "changeTodoStatus",
+        "x-required-role": "USER",
+        "parameters": [ { "$ref": "#/components/parameters/IfMatch" } ],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ChangeStatusRequest" } } }
+        },
+        "responses": {
+          "200": {
+            "description": "Status changed",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Todo" } } }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "503": { "$ref": "#/components/responses/ServiceUnavailable" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "409": { "$ref": "#/components/responses/Conflict" },
+          "412": { "$ref": "#/components/responses/PreconditionFailed" }
+        }
+      }
+    },
+    "/admin/todos/{todoId}/assignee": {
+      "parameters": [ { "$ref": "#/components/parameters/TodoId" } ],
+      "put": {
+        "tags": ["Todos", "Admin"],
+        "summary": "Reassign a todo (admin only)",
+        "description": "Moves the todo from its current assignee to another user. A `USER` gets `403`.",
+        "operationId": "reassignTodo",
+        "x-required-role": "ADMIN",
+        "parameters": [ { "$ref": "#/components/parameters/IfMatch" } ],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ReassignRequest" } } }
+        },
+        "responses": {
+          "200": {
+            "description": "Reassigned",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Todo" } } }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "503": { "$ref": "#/components/responses/ServiceUnavailable" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "412": { "$ref": "#/components/responses/PreconditionFailed" }
+        }
+      }
+    },
+    "/admin/reports/todo-aging": {
+      "get": {
+        "tags": ["Reports"],
+        "summary": "Open-todo aging report for a user (admin only)",
+        "description": "Counts the user's todos that are not `DONE`, grouped by age. Age = now - `createdAt`. Each bucket includes its lower bound and excludes its upper bound. Every bucket is returned, including those with a count of 0.\n\nBuckets: `0-1d`, `1-3d`, `3-7d`, `7-14d`, `14-30d`, `30d+`.",
+        "operationId": "getTodoAgingReport",
+        "x-required-role": "ADMIN",
+        "parameters": [
+          {
+            "name": "userId",
+            "in": "query",
+            "required": true,
+            "description": "The assignee to report on.",
+            "schema": { "type": "string", "format": "uuid" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Aging buckets",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AgingReport" } } }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "503": { "$ref": "#/components/responses/ServiceUnavailable" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      }
+    },
+    "/admin/revocations/tokens": {
+      "post": {
+        "tags": ["Token revocation", "Admin"],
+        "summary": "Revoke one token (admin only)",
+        "description": "Adds the token's `jti` to the blacklist. The record's TTL is `ACCESS_TOKEN_TTL` + clock skew, counted from now. That is enough because no token lives longer. Revoking a token that is already revoked returns the existing entry with 200. The admin finds the `tokenId` in the access logs (every request logs `jti` and `sub`) or in the `tokenId` returned at login.",
+        "operationId": "revokeToken",
+        "x-required-role": "ADMIN",
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RevokeTokenRequest" } } }
+        },
+        "responses": {
+          "201": {
+            "description": "Revoked",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/TokenRevocation" } } }
+          },
+          "200": {
+            "description": "Already revoked",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/TokenRevocation" } } }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "503": { "$ref": "#/components/responses/ServiceUnavailable" },
+          "403": { "$ref": "#/components/responses/Forbidden" }
+        }
+      },
+      "get": {
+        "tags": ["Token revocation", "Admin"],
+        "summary": "List revoked tokens that are still active (admin only)",
+        "description": "Expired entries drop out by themselves, so the list stays small.",
+        "operationId": "listTokenRevocations",
+        "x-required-role": "ADMIN",
+        "parameters": [
+          { "name": "userId", "in": "query", "required": false, "schema": { "type": "string", "format": "uuid" } },
+          { "$ref": "#/components/parameters/Limit" },
+          { "$ref": "#/components/parameters/Cursor" }
+        ],
+        "responses": {
+          "200": {
+            "description": "Active token revocations",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/TokenRevocationPage" } } }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "503": { "$ref": "#/components/responses/ServiceUnavailable" },
+          "403": { "$ref": "#/components/responses/Forbidden" }
+        }
+      }
+    },
+    "/admin/revocations/tokens/{tokenId}": {
+      "parameters": [ { "$ref": "#/components/parameters/TokenId" } ],
+      "get": {
+        "tags": ["Token revocation", "Admin"],
+        "summary": "Get one token revocation (admin only)",
+        "operationId": "getTokenRevocation",
+        "x-required-role": "ADMIN",
+        "responses": {
+          "200": {
+            "description": "The revocation",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/TokenRevocation" } } }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "503": { "$ref": "#/components/responses/ServiceUnavailable" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      },
+      "delete": {
+        "tags": ["Token revocation", "Admin"],
+        "summary": "Restore a revoked token (admin only)",
+        "description": "Removes the entry from the blacklist. The token works again if it has not expired yet.",
+        "operationId": "deleteTokenRevocation",
+        "x-required-role": "ADMIN",
+        "responses": {
+          "204": { "description": "Removed" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "503": { "$ref": "#/components/responses/ServiceUnavailable" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      }
+    },
+    "/admin/revocations/users": {
+      "get": {
+        "tags": ["Token revocation", "Admin"],
+        "summary": "List users whose tokens were revoked, while still active (admin only)",
+        "operationId": "listUserRevocations",
+        "x-required-role": "ADMIN",
+        "parameters": [
+          { "$ref": "#/components/parameters/Limit" },
+          { "$ref": "#/components/parameters/Cursor" }
+        ],
+        "responses": {
+          "200": {
+            "description": "Active user revocations",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/UserRevocationPage" } } }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "503": { "$ref": "#/components/responses/ServiceUnavailable" },
+          "403": { "$ref": "#/components/responses/Forbidden" }
+        }
+      }
+    },
+    "/admin/revocations/users/{userId}": {
+      "parameters": [ { "$ref": "#/components/parameters/UserId" } ],
+      "put": {
+        "tags": ["Token revocation", "Admin"],
+        "summary": "Revoke all of a user's tokens (admin only)",
+        "description": "Sets `revokedBefore` to now. Every token issued to the user at or before that time is rejected. Tokens issued later, after the user signs in again, work. Calling it again moves `revokedBefore` forward, so the call is idempotent. The record's TTL is `ACCESS_TOKEN_TTL` + clock skew. An admin may revoke their own tokens and then sign in again with their password.",
+        "operationId": "revokeUserTokens",
+        "x-required-role": "ADMIN",
+        "requestBody": {
+          "required": false,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RevokeUserRequest" } } }
+        },
+        "responses": {
+          "200": {
+            "description": "The user's tokens are revoked",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/UserRevocation" } } }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "503": { "$ref": "#/components/responses/ServiceUnavailable" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      },
+      "get": {
+        "tags": ["Token revocation", "Admin"],
+        "summary": "Get a user's revocation (admin only)",
+        "operationId": "getUserRevocation",
+        "x-required-role": "ADMIN",
+        "responses": {
+          "200": {
+            "description": "The active revocation",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/UserRevocation" } } }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "503": { "$ref": "#/components/responses/ServiceUnavailable" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      },
+      "delete": {
+        "tags": ["Token revocation", "Admin"],
+        "summary": "Lift a user's revocation (admin only)",
+        "description": "Removes the record. The user's tokens that have not expired work again.",
+        "operationId": "deleteUserRevocation",
+        "x-required-role": "ADMIN",
+        "responses": {
+          "204": { "description": "Removed" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "503": { "$ref": "#/components/responses/ServiceUnavailable" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "bearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "JWT",
+        "description": "Session token issued by this service after OAuth or admin login."
+      }
+    },
+    "parameters": {
+      "OAuthProvider": {
+        "name": "provider",
+        "in": "path",
+        "required": true,
+        "schema": { "type": "string", "enum": ["google", "github"] }
+      },
+      "TokenId": {
+        "name": "tokenId",
+        "in": "path",
+        "required": true,
+        "description": "The token's `jti` claim.",
+        "schema": { "type": "string", "format": "uuid" }
+      },
+      "UserId": {
+        "name": "userId",
+        "in": "path",
+        "required": true,
+        "schema": { "type": "string", "format": "uuid" }
+      },
+      "TodoId": {
+        "name": "todoId",
+        "in": "path",
+        "required": true,
+        "schema": { "type": "string", "format": "uuid" }
+      },
+      "IfMatch": {
+        "name": "If-Match",
+        "in": "header",
+        "required": false,
+        "description": "ETag from a previous read. If it no longer matches, the request fails with 412.",
+        "schema": { "type": "string" }
+      },
+      "Limit": {
+        "name": "limit",
+        "in": "query",
+        "required": false,
+        "schema": { "type": "integer", "minimum": 1, "maximum": 100, "default": 25 }
+      },
+      "Cursor": {
+        "name": "cursor",
+        "in": "query",
+        "required": false,
+        "description": "Opaque cursor from `nextCursor` of the previous page.",
+        "schema": { "type": "string" }
+      }
+    },
+    "schemas": {
+      "Role": {
+        "type": "string",
+        "enum": ["USER", "ADMIN"]
+      },
+      "TodoStatus": {
+        "type": "string",
+        "enum": ["CREATED", "IN_PROGRESS", "BLOCKED", "DONE"]
+      },
+      "User": {
+        "type": "object",
+        "required": ["id", "email", "userName", "role", "createdAt"],
+        "properties": {
+          "id": { "type": "string", "format": "uuid", "readOnly": true },
+          "email": { "type": "string", "format": "email" },
+          "userName": { "type": "string", "minLength": 1, "maxLength": 64 },
+          "role": { "$ref": "#/components/schemas/Role" },
+          "createdAt": { "type": "string", "format": "date-time", "readOnly": true }
+        }
+      },
+      "UserSummary": {
+        "type": "object",
+        "description": "Short form of a user, embedded in a todo.",
+        "required": ["id", "userName", "email"],
+        "properties": {
+          "id": { "type": "string", "format": "uuid" },
+          "userName": { "type": "string" },
+          "email": { "type": "string", "format": "email" }
+        }
+      },
+      "Todo": {
+        "type": "object",
+        "required": ["id", "title", "status", "assignee", "createdBy", "createdAt", "updatedAt"],
+        "properties": {
+          "id": { "type": "string", "format": "uuid", "readOnly": true },
+          "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+          "summary": { "type": "string", "maxLength": 5000, "nullable": true },
+          "status": { "$ref": "#/components/schemas/TodoStatus" },
+          "assignee": { "$ref": "#/components/schemas/UserSummary" },
+          "createdBy": { "$ref": "#/components/schemas/UserSummary" },
+          "dueBy": { "type": "string", "format": "date-time", "nullable": true },
+          "createdAt": { "type": "string", "format": "date-time", "readOnly": true },
+          "updatedAt": { "type": "string", "format": "date-time", "readOnly": true }
+        },
+        "example": {
+          "id": "8f14e45f-ceea-4e7a-9b1c-2a1d3e4f5a6b",
+          "title": "Write API spec",
+          "summary": "OpenAPI document for iteration 1",
+          "status": "IN_PROGRESS",
+          "assignee": { "id": "3c59dc04-8f8a-4a1c-b6c1-0d2e3f4a5b6c", "userName": "jdoe", "email": "jdoe@example.com" },
+          "createdBy": { "id": "3c59dc04-8f8a-4a1c-b6c1-0d2e3f4a5b6c", "userName": "jdoe", "email": "jdoe@example.com" },
+          "dueBy": "2026-12-12T17:00:00Z",
+          "createdAt": "2026-12-05T09:30:00Z",
+          "updatedAt": "2026-12-05T11:00:00Z"
+        }
+      },
+      "CreateTodoRequest": {
+        "type": "object",
+        "required": ["title"],
+        "properties": {
+          "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+          "summary": { "type": "string", "maxLength": 5000 },
+          "dueBy": { "type": "string", "format": "date-time" },
+          "assigneeId": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Admin only. A USER must leave it out or send their own id."
+          }
+        },
+        "additionalProperties": false
+      },
+      "UpdateTodoRequest": {
+        "type": "object",
+        "minProperties": 1,
+        "description": "Send only the fields to change. Send `null` to clear `summary` or `dueBy`.",
+        "properties": {
+          "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+          "summary": { "type": "string", "maxLength": 5000, "nullable": true },
+          "dueBy": { "type": "string", "format": "date-time", "nullable": true }
+        },
+        "additionalProperties": false
+      },
+      "ChangeStatusRequest": {
+        "type": "object",
+        "required": ["status"],
+        "properties": {
+          "status": { "$ref": "#/components/schemas/TodoStatus" }
+        },
+        "additionalProperties": false
+      },
+      "ReassignRequest": {
+        "type": "object",
+        "required": ["assigneeId"],
+        "properties": {
+          "assigneeId": { "type": "string", "format": "uuid" }
+        },
+        "additionalProperties": false
+      },
+      "AdminLoginRequest": {
+        "type": "object",
+        "required": ["userName", "password"],
+        "properties": {
+          "userName": { "type": "string" },
+          "password": { "type": "string", "format": "password" }
+        },
+        "additionalProperties": false
+      },
+      "AuthToken": {
+        "type": "object",
+        "required": ["accessToken", "tokenId", "tokenType", "expiresIn", "user"],
+        "properties": {
+          "accessToken": { "type": "string" },
+          "tokenId": { "type": "string", "format": "uuid", "description": "The token's `jti`. Use it to revoke this one token." },
+          "tokenType": { "type": "string", "enum": ["Bearer"] },
+          "expiresIn": { "type": "integer", "description": "Seconds until the token expires." },
+          "user": { "$ref": "#/components/schemas/User" }
+        }
+      },
+      "TodoPage": {
+        "type": "object",
+        "required": ["items"],
+        "properties": {
+          "items": { "type": "array", "items": { "$ref": "#/components/schemas/Todo" } },
+          "nextCursor": { "type": "string", "nullable": true }
+        }
+      },
+      "UserPage": {
+        "type": "object",
+        "required": ["items"],
+        "properties": {
+          "items": { "type": "array", "items": { "$ref": "#/components/schemas/User" } },
+          "nextCursor": { "type": "string", "nullable": true }
+        }
+      },
+      "AgingBucket": {
+        "type": "object",
+        "required": ["label", "minDays", "count"],
+        "properties": {
+          "label": { "type": "string", "enum": ["0-1d", "1-3d", "3-7d", "7-14d", "14-30d", "30d+"] },
+          "minDays": { "type": "integer", "description": "Lower bound, included." },
+          "maxDays": { "type": "integer", "nullable": true, "description": "Upper bound, excluded. Null for the last bucket." },
+          "count": { "type": "integer", "minimum": 0 }
+        }
+      },
+      "AgingReport": {
+        "type": "object",
+        "required": ["user", "generatedAt", "totalOpen", "buckets"],
+        "properties": {
+          "user": { "$ref": "#/components/schemas/UserSummary" },
+          "generatedAt": { "type": "string", "format": "date-time", "description": "The 'now' used to compute ages." },
+          "totalOpen": { "type": "integer", "description": "Todos not in DONE." },
+          "buckets": { "type": "array", "items": { "$ref": "#/components/schemas/AgingBucket" } }
+        },
+        "example": {
+          "user": { "id": "3c59dc04-8f8a-4a1c-b6c1-0d2e3f4a5b6c", "userName": "jdoe", "email": "jdoe@example.com" },
+          "generatedAt": "2026-12-05T12:00:00Z",
+          "totalOpen": 9,
+          "buckets": [
+            { "label": "0-1d", "minDays": 0, "maxDays": 1, "count": 2 },
+            { "label": "1-3d", "minDays": 1, "maxDays": 3, "count": 3 },
+            { "label": "3-7d", "minDays": 3, "maxDays": 7, "count": 1 },
+            { "label": "7-14d", "minDays": 7, "maxDays": 14, "count": 0 },
+            { "label": "14-30d", "minDays": 14, "maxDays": 30, "count": 2 },
+            { "label": "30d+", "minDays": 30, "maxDays": null, "count": 1 }
+          ]
+        }
+      },
+      "RevokeTokenRequest": {
+        "type": "object",
+        "required": ["tokenId"],
+        "properties": {
+          "tokenId": { "type": "string", "format": "uuid", "description": "The `jti` of the token to revoke." },
+          "reason": { "type": "string", "maxLength": 500 }
+        },
+        "additionalProperties": false
+      },
+      "RevokeUserRequest": {
+        "type": "object",
+        "properties": {
+          "reason": { "type": "string", "maxLength": 500 }
+        },
+        "additionalProperties": false
+      },
+      "TokenRevocation": {
+        "type": "object",
+        "required": ["tokenId", "revokedBy", "revokedAt", "expiresAt"],
+        "properties": {
+          "tokenId": { "type": "string", "format": "uuid" },
+          "userId": { "type": "string", "format": "uuid", "nullable": true, "description": "Set when the service could link the jti to a user from its logs. Otherwise null." },
+          "reason": { "type": "string", "nullable": true },
+          "revokedBy": { "$ref": "#/components/schemas/UserSummary" },
+          "revokedAt": { "type": "string", "format": "date-time" },
+          "expiresAt": { "type": "string", "format": "date-time", "description": "When the entry expires from the blacklist." }
+        }
+      },
+      "UserRevocation": {
+        "type": "object",
+        "required": ["user", "revokedBefore", "revokedBy", "revokedAt", "expiresAt"],
+        "properties": {
+          "user": { "$ref": "#/components/schemas/UserSummary" },
+          "revokedBefore": { "type": "string", "format": "date-time", "description": "Tokens with `iat` at or before this time are rejected." },
+          "reason": { "type": "string", "nullable": true },
+          "revokedBy": { "$ref": "#/components/schemas/UserSummary" },
+          "revokedAt": { "type": "string", "format": "date-time" },
+          "expiresAt": { "type": "string", "format": "date-time", "description": "When the entry expires from the blacklist." }
+        }
+      },
+      "TokenRevocationPage": {
+        "type": "object",
+        "required": ["items"],
+        "properties": {
+          "items": { "type": "array", "items": { "$ref": "#/components/schemas/TokenRevocation" } },
+          "nextCursor": { "type": "string", "nullable": true }
+        }
+      },
+      "UserRevocationPage": {
+        "type": "object",
+        "required": ["items"],
+        "properties": {
+          "items": { "type": "array", "items": { "$ref": "#/components/schemas/UserRevocation" } },
+          "nextCursor": { "type": "string", "nullable": true }
+        }
+      },
+      "Error": {
+        "type": "object",
+        "required": ["code", "message"],
+        "properties": {
+          "code": { "type": "string", "example": "TOKEN_REVOKED", "description": "For example TOKEN_REVOKED, INVALID_STATUS_TRANSITION, FORBIDDEN_ROLE." },
+          "message": { "type": "string" },
+          "details": { "type": "object", "additionalProperties": true }
+        }
+      }
+    },
+    "responses": {
+      "BadRequest": {
+        "description": "The request is malformed or fails validation",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+      },
+      "Unauthorized": {
+        "description": "No credentials, or an invalid, expired or revoked token (code TOKEN_REVOKED)",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+      },
+      "Forbidden": {
+        "description": "The caller's role does not allow this",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+      },
+      "NotFound": {
+        "description": "Not found, or not visible to the caller",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+      },
+      "Conflict": {
+        "description": "The status transition is not allowed",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+      },
+      "PreconditionFailed": {
+        "description": "The If-Match ETag is stale",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+      },
+      "ServiceUnavailable": {
+        "description": "The token blacklist (Aerospike) cannot be reached, and either the in-memory copy is too old (older than ACCESS_TOKEN_TTL or never synced) or the route is under /admin/*. The request fails closed.",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+      }
+    }
+  }
+}

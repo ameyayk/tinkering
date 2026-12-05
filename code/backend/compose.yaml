@@ -1,0 +1,32 @@
+# Local MariaDB and Aerospike for development and integration tests.
+#
+#   docker compose up -d --wait
+#
+# Aerospike here is Community Edition: it has no users or roles and no
+# strong-consistency mode, so leave AEROSPIKE_*_USER empty. Production needs
+# Enterprise Edition for the read-only/read-write credential split.
+services:
+  mariadb:
+    image: mariadb:11.4
+    environment:
+      MARIADB_ROOT_PASSWORD: test
+      MARIADB_DATABASE: todo
+    ports:
+      - "127.0.0.1:3306:3306"
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 3s
+      retries: 30
+
+  aerospike:
+    image: aerospike/aerospike-server:7.2
+    environment:
+      NAMESPACE: auth   # the blacklist namespace
+      DEFAULT_TTL: "0"  # every write sets its own TTL
+      NSUP_PERIOD: "60" # TTL writes need nsup enabled
+    ports:
+      - "127.0.0.1:3000:3000"
+    healthcheck:
+      test: ["CMD", "asinfo", "-v", "status"]
+      interval: 3s
+      retries: 30

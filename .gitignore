@@ -1,0 +1,19 @@
+# --- Secrets: never commit ---
+# Real settings live in .env files; only the .env.example templates are committed.
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# --- Dependencies and build output ---
+node_modules/
+dist/
+*.tsbuildinfo
+/code/backend/bin/
+
+# --- Local clutter ---
+.DS_Store
+*.log
+.idea/
+.vscode/
